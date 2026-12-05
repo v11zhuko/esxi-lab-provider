@@ -1,16 +1,15 @@
 # Metrics
 
 All application metrics are defined in [`metrics.go`](metrics.go) and pushed
-directly to **Google Cloud Monitoring** via the
-[OpenTelemetry GoogleCloud exporter](https://github.com/GoogleCloudPlatform/opentelemetry-operations-go).
-No collector daemon is required.
+directly to **Google Cloud Monitoring** via the standard OpenTelemetry OTLP
+exporter (`telemetry.googleapis.com`). No collector daemon is required.
 
 ## Architecture
 
 ```
 Go binary  (systemd timer, exits after each run)
-  └─▶  GoogleCloud OTel exporter  (in-process)
-         └─▶  Google Cloud Monitoring API
+  └─▶  OTLP metric exporter  (in-process → telemetry.googleapis.com)
+         └─▶  Google Cloud Monitoring (workload.googleapis.com/*)
 ```
 
 Because the binary exits after every run, `MeterProvider.Shutdown()` is called
@@ -34,7 +33,8 @@ The required IAM role is `roles/monitoring.metricWriter`, bound in
 ## Metric Catalog
 
 OTel names below land under **`workload.googleapis.com/<name>`** in Cloud
-Monitoring (exporter default — not `custom.googleapis.com`).
+Monitoring (an OTel view prefixes instrument names before OTLP export so
+existing dashboards keep working — not `prometheus.googleapis.com`).
 
 Resource type is typically `generic_task` with `service.name=esxi-lab-scheduler`.
 

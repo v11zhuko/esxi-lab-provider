@@ -1,7 +1,8 @@
 // Package metrics defines all application metrics and provides helpers for
 // initialising and shutting down the OTel MeterProvider for batch (cron)
 // runs. Metrics are exported directly to Google Cloud Monitoring via the
-// GoogleCloud OTel exporter — no collector daemon is required.
+// standard OTLP exporter (telemetry.googleapis.com) — no collector daemon
+// is required.
 //
 // Each Run() call is a fresh process, so counters use delta temporality:
 // every run reports its own increments rather than a lifetime total.
@@ -14,12 +15,15 @@ import (
 	"os"
 	"time"
 
-	gcpexporter "github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/oauth"
 )
 
 const instrumentationName = "github.com/EpicMandM/esxi-lab-provider"
@@ -136,36 +140,70 @@ func New(meter metric.Meter) (*Metrics, error) {
 	return m, nil
 }
 
-// InitProvider initialises a Google Cloud Monitoring MeterProvider and
-// registers it as the global OTel provider. Call the returned shutdown
-// function (with a deadline context) before the process exits to flush
-// all metrics.
+// InitProvider initialises a Google Cloud Monitoring MeterProvider via the
+// standard OTLP exporter and registers it as the global OTel provider. Call
+// the returned shutdown function (with a deadline context) before the process
+// exits to flush all metrics.
 //
-// Metric types are exported as workload.googleapis.com/<name> (OTel GCP
-// exporter default). Credentials come from Application Default Credentials
+// Metric types are exported as workload.googleapis.com/<name> (via an OTel
+// view that prefixes instrument names) so existing dashboards keep working.
+// Credentials come from Application Default Credentials
 // (GOOGLE_APPLICATION_CREDENTIALS / SERVICE_ACCOUNT_PATH). Optional
 // GOOGLE_CLOUD_PROJECT / GCP_PROJECT pins the destination project.
 func InitProvider(ctx context.Context) (meter metric.Meter, shutdown func(context.Context) error, err error) {
-	var exporterOpts []gcpexporter.Option
-	if project := firstNonEmpty(os.Getenv("GOOGLE_CLOUD_PROJECT"), os.Getenv("GCP_PROJECT")); project != "" {
-		exporterOpts = append(exporterOpts, gcpexporter.WithProjectID(project), gcpexporter.WithDestinationProjectQuota())
-	}
-
-	exporter, err := gcpexporter.New(exporterOpts...)
+	creds, err := oauth.NewApplicationDefault(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create googlecloud exporter: %w", err)
+		return nil, nil, fmt.Errorf("load application default credentials: %w", err)
 	}
 
-	res, err := resource.New(ctx,
+	project := firstNonEmpty(os.Getenv("GOOGLE_CLOUD_PROJECT"), os.Getenv("GCP_PROJECT"))
+
+	resourceOpts := []resource.Option{
 		resource.WithFromEnv(),
 		resource.WithTelemetrySDK(),
 		resource.WithAttributes(
 			semconv.ServiceName("esxi-lab-scheduler"),
 			semconv.ServiceNamespace("esxi-lab"),
 		),
-	)
+	}
+	if project != "" {
+		resourceOpts = append(resourceOpts, resource.WithAttributes(
+			semconv.CloudProviderGCP,
+			semconv.CloudAccountID(project),
+			attribute.String("gcp.project_id", project),
+		))
+	}
+
+	res, err := resource.New(ctx, resourceOpts...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create resource: %w", err)
+	}
+
+	exporterOpts := []otlpmetricgrpc.Option{
+		otlpmetricgrpc.WithEndpoint("telemetry.googleapis.com:443"),
+		otlpmetricgrpc.WithDialOption(grpc.WithPerRPCCredentials(creds)),
+	}
+	if project != "" {
+		// Charge quota / create descriptors in the destination project.
+		exporterOpts = append(exporterOpts, otlpmetricgrpc.WithHeaders(map[string]string{
+			"x-goog-user-project": project,
+		}))
+	}
+
+	exporter, err := otlpmetricgrpc.New(ctx, exporterOpts...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create otlp metric exporter: %w", err)
+	}
+
+	// Keep legacy Cloud Monitoring metric types so dashboards that query
+	// workload.googleapis.com/lab.* continue to work after leaving the
+	// deprecated GoogleCloud OTel exporter.
+	prefixView := func(i sdkmetric.Instrument) (sdkmetric.Stream, bool) {
+		return sdkmetric.Stream{
+			Name:        "workload.googleapis.com/" + i.Name,
+			Description: i.Description,
+			Unit:        i.Unit,
+		}, true
 	}
 
 	// Short export interval so a oneshot cron still has a chance to flush
@@ -175,6 +213,7 @@ func InitProvider(ctx context.Context) (meter metric.Meter, shutdown func(contex
 		sdkmetric.WithReader(
 			sdkmetric.NewPeriodicReader(exporter, sdkmetric.WithInterval(5*time.Second)),
 		),
+		sdkmetric.WithView(prefixView),
 	)
 
 	otel.SetMeterProvider(provider)
