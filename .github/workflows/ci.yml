@@ -31,7 +31,7 @@ jobs:
       - name: Install golangci-lint
         env:
           # renovate: datasource=github-releases depName=golangci/golangci-lint
-          GOLANGCI_LINT_VERSION: v2.15.0
+          GOLANGCI_LINT_VERSION: v2.16.0
         run: |
           curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b $(go env GOPATH)/bin "$GOLANGCI_LINT_VERSION"
           echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
